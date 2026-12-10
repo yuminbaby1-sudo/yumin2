@@ -2708,8 +2708,50 @@ def remote_alert_keys() -> set:
     return set()
 
 
-ALERT_CATS = {"regime": "大盤環境轉折", "cand": "新進推薦", "hold": "持股警示", "watch": "自選股事件"}
+ALERT_CATS = {"regime": "大盤環境轉折", "cand": "新進推薦", "rebound": "急跌反彈觀察（空頭）", "hold": "持股警示", "watch": "自選股事件"}
 LVL_TXT = {2: "🟢 多頭（最多4檔）", 1: "🟡 中性（最多2檔）", 0: "🔴 空頭（不新進場）"}
+
+REBOUND_NOTE = ("⚠ 高風險：歷史統計 10 日勝率約 64%、最差單筆 -35%；單檔 ≤3–5%、同批總曝險 ≤15%，"
+                "持有 10–20 日或破訊號日低點停損，不攤平。")
+
+
+def crash_rebound_watch(eng, exclude=None, top: int = 10) -> list:
+    """空頭急跌反彈觀察清單：5 日跌幅 ≤-15% 且量 > 前 20 日均量 2 倍（3 倍標強訊號）。
+
+    依據 2017–26 事件研究：此組合 10 日勝率約 64%；單純低點爆量、長下影、逆勢強勢股
+    期望值為負，故不列入。僅供觀察評估，不是一般新進場推薦。
+    """
+    P = getattr(eng, "P", {}) or {}
+    if not all(k in P for k in ("Close", "Volume", "Low")) or len(eng.idx) < 26:
+        return []
+    close, vol, low = P["Close"], P["Volume"], P["Low"]
+    ret5 = close.iloc[-1] / close.iloc[-6] - 1.0
+    vol_x = vol.iloc[-1] / vol.iloc[-21:-1].mean()
+    liq = eng.liquid.iloc[-1].reindex(close.columns).fillna(False).astype(bool) \
+        if getattr(eng, "liquid", None) is not None else pd.Series(True, index=close.columns)
+    excl = set(exclude or ())
+    rows = []
+    for code in close.columns:
+        if code in excl or not bool(liq.get(code, False)):
+            continue
+        r, x, c = float(ret5.get(code, np.nan)), float(vol_x.get(code, np.nan)), float(close.iloc[-1].get(code, np.nan))
+        if np.isfinite(r) and np.isfinite(x) and np.isfinite(c) and c > 10 and r <= -0.15 and x > 2.0:
+            rows.append(dict(code=str(code), ret5=r * 100, vol_x=x, strong=bool(x > 3.0),
+                             close=c, low=float(low.iloc[-1].get(code, np.nan))))
+    rows.sort(key=lambda d: (not d["strong"], d["ret5"]))
+    return rows[:top]
+
+
+def rebound_lines(rows: list, names: dict) -> list:
+    if not rows:
+        return ["📉 急跌反彈觀察清單：今日無符合（5日跌≥15%＋爆量2倍）標的。"]
+    lines = ["📉 急跌反彈觀察清單（空頭高風險，非一般推薦）："]
+    for d in rows:
+        nm = names.get(d["code"], "")
+        lines.append(f"{'🔥強訊號 ' if d['strong'] else ''}{nm}({d['code']}) 5日{d['ret5']:+.1f}%｜量{d['vol_x']:.1f}倍｜收{d['close']:.2f}｜訊號日低{d['low']:.2f}")
+    lines.append(REBOUND_NOTE)
+    return lines
+
 
 
 def build_alerts(eng: Engine, params: Params, ctx: dict) -> list:
@@ -2726,6 +2768,10 @@ def build_alerts(eng: Engine, params: Params, ctx: dict) -> list:
                          f"🧭 大盤環境轉變：{LVL_TXT[int(prev)]} → {LVL_TXT[lvl]}（加權指數 {float(eng.bench_close.iloc[-1]):,.0f}）"))
     alert_state_set("regime_lvl", lvl)
 
+    if lvl == 0:
+        rows = crash_rebound_watch(eng, exclude=ctx["punish"])
+        if rows:
+            out.append(Alert(f"rebound|{date_s}", "rebound", "\n".join(rebound_lines(rows, names))))
     if lvl > 0:
         for i, c in enumerate(latest_candidates(eng, params, top=5, exclude=ctx["punish"], chip_fn=ctx["chip_fn"], held={str(r.get("code") or "").strip() for r in ctx["portfolio"]},
                                                  news_fn=ctx.get("news_fn")), 1):
@@ -3066,6 +3112,7 @@ def run_scan_cycle(get_prices_fn, meta_fn, inst_fn, news_loader):
         lines = [f"📡 {now:%m/%d %H:%M:%S} 掃描完成｜大盤 {LVL_TXT[lvl]}｜股票池 {len(eng.codes)} 檔｜新訊號 {len(fresh)} 則"]
         if lvl == 0:
             lines.append("大盤偏空，不產生新進場推薦。")
+            lines += rebound_lines(crash_rebound_watch(eng, exclude=ctx["punish"]), names)
         elif top:
             lines.append("目前符合條件前 3 名：")
             for i, c in enumerate(top, 1):
@@ -3598,6 +3645,17 @@ if page == PAGES[0]:
     (st.info if regime_ok else st.warning)(
         f"大盤環境：{LVL_TXT[regime_lvl]}｜加權指數 {bench_last:,.0f}｜股票池站上月線比例 {breadth:.0f}%"
         + ("" if regime_ok else "｜回測規則此時不新進場，以下僅供觀察"))
+    if regime_lvl == 0:
+        st.markdown("#### 📉 急跌反彈觀察清單（空頭高風險，非一般推薦）")
+        _rows = crash_rebound_watch(eng, exclude=meta["punish"])
+        if _rows:
+            st.dataframe(pd.DataFrame([{"股票": label(d["code"]), "5日跌幅%": round(d["ret5"], 1),
+                                        "量倍數": round(d["vol_x"], 1), "強訊號": "🔥" if d["strong"] else "",
+                                        "收盤": d["close"], "訊號日低點(停損參考)": d["low"]} for d in _rows]),
+                         hide_index=True, use_container_width=True)
+        else:
+            st.caption("今日無符合（5日跌≥15%＋爆量2倍）標的。")
+        st.caption(REBOUND_NOTE)
 
     if wf:
         _, bh = bench_return(eng.bench_close, wf["oos_equity"].index) if len(wf["oos_equity"]) else (None, np.nan)
