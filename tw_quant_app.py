@@ -2,6 +2,10 @@
 台股量化操盤決策系統 v2（單檔版）
 執行：pip install streamlit yfinance pandas numpy plotly requests lxml html5lib beautifulsoup4 tzdata
       streamlit run tw_quant_app.py
+改版(2026-12)：移除左側面板/持股健檢/全景篩選器，參數寫死常數；網站預設只讀排程 lite bundle；
+刪除 RSI反轉/反彈、布林收斂、KD、MACD 單獨計分與新聞關鍵字加減分（樣本外驗證為負/無效）；
+新增 RS多期(vs0050)、OBV60斜率、波動調整動量、低波動防守；0050核心+衛星、Top15-20分散、換手預算。
+TODO: point-in-time 股票池（歷史成交值滾動選池，消除存活者偏差）；跌停鎖死不可成交建模（目前停損出場假設可成交）。
       （背景推播模式）python tw_quant_app.py --daemon
 """
 from __future__ import annotations
@@ -833,7 +837,7 @@ class Params:
     hold: int = 30
     trail_atr: float = 4.5
     heat: str = "中"
-    active: float = 1.0        # 主動選股部位占資金比例；其餘閒置資金持有大盤(0050)。0 = 純大盤擇時
+    active: float = 0.25        # 主動選股部位占資金比例；其餘閒置資金持有大盤(0050)。0 = 純大盤擇時
     bear_cash: bool = False    # True=大盤空頭時全部空手；False=空頭仍持有大盤(不輸大盤，但回撤較大)
     partial: float = 0.5       # 漲到 +1R 先賣出的比例（分批停利：把浮盈變成實現獲利，勝率明顯提高，代價是少賺大波段）
 
@@ -845,19 +849,19 @@ class Params:
                 f"持股≤{self.hold}日｜主動{self.active:.0%}｜空頭{'空手' if self.bear_cash else '續抱大盤'}")
 
 
-# 八類特徵權重預設：由 walk-forward 在『樣本外』挑選，不再拍腦袋固定 75/20/5
+# 特徵權重預設（2026-12 依樣本外驗證重整）：刪除 compress/rebound/resil；
+# 新增 rsmulti(RS多期vs0050, test CAGR17.4%)、obv(OBV60斜率, test17.3%)、volmom(波動調整動量3月, test13.1%)、lowvol(防守)
 PRESETS = {
-    "均衡":       {"trend": .14, "compress": .08, "mom": .10, "rs": .20, "main": .20, "setup": .08, "nh": .10, "sector": .10},
-    "主力籌碼型": {"trend": .10, "compress": .05, "mom": .08, "rs": .15, "main": .35, "setup": .07, "nh": .08, "sector": .12},
-    "強勢領漲型": {"trend": .10, "compress": .05, "mom": .10, "rs": .30, "main": .10, "setup": .05, "nh": .20, "sector": .10},
-    "反彈型":     {"trend": .05, "compress": .05, "mom": .08, "rs": .12, "main": .15, "setup": .05, "nh": .05, "sector": .10,
-                   "resil": .15, "rebound": .20},        # 深跌反彈：抗跌領頭 + 超跌反轉/換手 佔 35%
+    "均衡":       {"trend": .15, "rs": .13, "volmom": .05, "rsmulti": .15, "obv": .14, "main": .14, "nh": .10, "sector": .05, "setup": .05, "lowvol": .04},
+    "主力籌碼型": {"trend": .10, "rs": .13, "rsmulti": .10, "obv": .20, "main": .28, "nh": .05, "sector": .05, "setup": .05, "lowvol": .04},
+    "強勢領漲型": {"trend": .15, "rs": .17, "volmom": .05, "rsmulti": .20, "obv": .10, "main": .08, "nh": .16, "sector": .05, "setup": .04},
+    "防守型":     {"trend": .15, "rs": .13, "rsmulti": .10, "obv": .10, "main": .14, "nh": .05, "sector": .05, "setup": .03, "lowvol": .25},
 }
 # 參數網格刻意縮小（96+2 組）：自由度越少，越不容易「在歷史上剛好幸運」＝過擬合越少。
 # 停損3ATR、追蹤4.5ATR、持股30日等已是合理先驗，固定不調。
 LEARNED = "學習型"          # 權重不是人為設定，而是用訓練期資料學出來的（嶺迴歸），並只在『沒看過的』測試期驗證
-FEAT_NAMES = ("trend", "compress", "mom", "rs", "nh", "sector", "main", "setup", "resil", "rebound")
-REBOUND = "反彈型"        # 深跌反彈 / 換手成功專用：可在大盤空頭的『止跌』時小部位進場（見 simulate）
+FEAT_NAMES = ("trend", "rs", "rsmulti", "obv", "volmom", "nh", "sector", "main", "setup", "lowvol")
+REBOUND = "__removed__"  # 反彈型已刪除（樣本外負報酬）；保留常數供舊存檔相容判斷
 DEFAULT_GRID = dict(
     preset=list(PRESETS) + [LEARNED],
     min_score=[65],
@@ -867,7 +871,7 @@ DEFAULT_GRID = dict(
     tp_r=[0.0],
     trail_atr=[4.5],
     hold=[30],
-    active=[0.25, 0.5, 1.0],
+    active=[0.15, 0.25, 0.4],  # 核心-衛星：0050核心60-85%，主動衛星上限40%
     bear_cash=[False, True],
     partial=[0.0, 0.5],
 )
@@ -940,6 +944,9 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     d["Ret60"] = c / c.shift(60) - 1
     d["Ret120"] = c / c.shift(120) - 1
     d["Hi250"] = c / h.rolling(250, min_periods=120).max()          # 距52週高點
+    _obv = (np.sign(c.diff()).fillna(0.0) * v).cumsum()
+    d["OBV60"] = _obv.diff(60) / (v.rolling(60).sum() + 1.0)        # OBV 60日斜率（量能正規化）
+    d["Vol60"] = c.pct_change().rolling(60).std()                   # 60日波動（低波動/波動調整動量用）
     for k in ("MF10", "TR10", "FR10"):                                # 主力(外資+投信)淨買超/成交量，需另外 attach_inst
         d[k] = np.nan
     # ---- 結構（停損/停利用）：波段低點、前高、箱型、頂背離、高檔爆量長上影 ----
@@ -1047,14 +1054,12 @@ def attach_inst(d: pd.DataFrame, inst) -> pd.DataFrame:
 
 PANEL_FIELDS = [
     "Open", "High", "Low", "Close", "Volume", "MA5", "MA10", "MA20", "MA60", "MA20_slope5", "EMA10",
-    "Vol_MA5", "Vol_MA20", "Turnover_MA5", "Amp20", "Bias5", "Bias10", "Bias20", "BB_Pct", "ATR", "RSI",
-    "K", "D", "MACD_Hist", "MFI", "CLV5", "CMF20", "AD_net20", "UDVR", "Close_loc", "Range5", "Low5",
+    "Vol_MA5", "Vol_MA20", "Turnover_MA5", "Amp20", "Bias5", "Bias10", "Bias20", "ATR", "RSI",
+    "CMF20", "AD_net20", "UDVR", "Close_loc", "Low5",
     "High20_prev", "pct", "Ret20", "Ret60", "Ret120", "Hi250", "MF10", "TR10", "FR10",
     "SWL", "High60_prev", "Low60_prev", "Hi250p", "Low20_prev", "TopDiv", "Distr", "Surge",
-    "Hammer", "Engulf", "High3_prev", "BullDiv", "DryCnt5", "Dd60",
-    "CapitBlack", "CapitConfirm", "CapitVol", "GapDn", "IslandRev",
-    "MA5_TurnUp", "Bias60", "ExtrBias20", "ExtrBias60", "ResistAbsorb",
-    "KD_MidGold", "BullDivExt", "DrawdownPct", "DropFromPeak", "RS_3d",
+    "OBV60", "Vol60", "Bias60",
+
 ]
 
 
@@ -1105,69 +1110,32 @@ def compute_features(P: dict, bench_close: pd.Series, groups: dict | None = None
     f = {}
     f["trend"] = 0.25 * ((C > P["MA20"]).astype(float) + (P["MA20"] > P["MA60"]).astype(float)
                          + (P["MA20_slope5"] > 0).astype(float) + (P["EMA10"] > P["MA20"]).astype(float))
-    f["compress"] = 0.6 * (1 - P["BB_Pct"]) + 0.4 * (P["Range5"] < 6).astype(float)
-    vol_up = ((P["Volume"] > P["Vol_MA5"] * 1.2) & (C > P["Open"])).astype(float)
-    f["mom"] = (0.3 * ((P["RSI"] >= 50) & (P["RSI"] <= 70)).astype(float)
-                + 0.3 * (P["MACD_Hist"] > 0).astype(float)
-                + 0.2 * ((P["K"] > P["D"]) & (P["K"] >= 50) & (P["K"] <= 82)).astype(float)
-                + 0.2 * vol_up)
-    # 相對強度：橫斷面動能百分位（強者恆強；比『贏大盤多少』更能抓到領漲股）
+    # 相對強度：橫斷面動能百分位
     mb = 0.5 * P["Ret60"] + 0.3 * P["Ret120"].fillna(P["Ret60"]) + 0.2 * P["Ret20"]
     f["rs"] = mb.rank(axis=1, pct=True)
+    # RS多期 vs 0050（新增，驗證 test 期最佳）：1/3/6月超額報酬加權後橫斷面排名
+    b = bench_close.reindex(C.index).ffill()
+    ex = lambda n, r: r.sub(b / b.shift(n) - 1, axis=0)
+    rsm = 0.25 * ex(20, P["Ret20"]) + 0.45 * ex(60, P["Ret60"]) + 0.30 * ex(120, P["Ret120"].fillna(P["Ret60"]))
+    f["rsmulti"] = rsm.rank(axis=1, pct=True)
+    # OBV60 斜率（新增，驗證次佳）：量能累積方向
+    f["obv"] = P["OBV60"].rank(axis=1, pct=True) if "OBV60" in P else f["rs"] * 0 + 0.5
+    # 波動調整動量（新增）：3月報酬 / 60日波動，橫斷面排名
+    vm = P["Ret60"] / (P["Vol60"] * np.sqrt(60) + 1e-9) if "Vol60" in P else mb
+    f["volmom"] = vm.rank(axis=1, pct=True)
+    # 低波動防守：波動越低分越高
+    f["lowvol"] = (1 - P["Vol60"].rank(axis=1, pct=True)) if "Vol60" in P else f["rs"] * 0 + 0.5
     f["nh"] = ((P["Hi250"] - 0.7) / 0.3).clip(0, 1)               # 逼近52週新高
     f["sector"] = sector_strength(mb, groups or {})
-    # 主力：真實外資+投信買超（有資料時）融合量價足跡（吸籌日/資金流/上漲量）；沒資料時退回量價足跡
     proxy = (0.35 * ((P["CMF20"] + 0.05) / 0.25).clip(0, 1)
              + 0.35 * ((P["AD_net20"] + 1) / 4).clip(0, 1)
              + 0.30 * ((P["UDVR"] - 0.8) / 1.2).clip(0, 1))
     real = 0.5 * ((P["MF10"] + 0.01) / 0.06).clip(0, 1) + 0.5 * (P["TR10"] / 0.02).clip(0, 1)
     f["main"] = (0.55 * real + 0.45 * proxy).where(P["MF10"].notna(), proxy)
-    box = (P["High20_prev"] - P["Low20_prev"]) / C                      # 平台整理幅度（狹幅橫盤才算有效突破）
+    box = (P["High20_prev"] - P["Low20_prev"]) / C
     breakout = ((C > P["High20_prev"]) & (P["Volume"] > 1.3 * P["Vol_MA20"]) & (P["Close_loc"] > 0.6)
                 & (box < 0.20)).astype(float)
-    pullback = ((P["MA20_slope5"] > 0) & (P["Bias10"].abs() <= 2.0) & (P["RSI"] >= 42) & (P["RSI"] <= 62)
-                & (P["Volume"] < P["Vol_MA5"] * 0.9) & (C > P["MA20"])).astype(float)
-    f["setup"] = np.maximum(breakout, 0.8 * pullback)
-    # ---- 深跌反彈：抗跌領頭(resil，只在大盤自 20 日高回落 ≥4% 時有值) 與 超跌反轉/換手(rebound) ----
-    b = bench_close.reindex(C.index).ffill()
-    idx_weak = ((b / b.rolling(20, min_periods=5).max() - 1) <= -0.04).astype(float)
-    ex5 = (C / C.shift(5) - 1).sub(b / b.shift(5) - 1, axis=0)                                  # 近 5 日相對大盤的超額報酬
-    hold_low = (P["Low"] > P["Low20_prev"]).astype(float)                                       # 沒有跌破前 20 日低點
-    above = ((C > P["MA20"]) | (C > P["MA60"])).astype(float)                                   # 守在月線或季線之上
-    # 增強：近 3 日跌幅小於大盤跌幅（相對強弱條件 1）
-    bench_3d = b / b.shift(3) - 1
-    stock_3d = C / C.shift(3) - 1
-    rs_3d_vs_bench = stock_3d.gt(bench_3d, axis=0).astype(float)                                # 個股 3 日跌幅 < 大盤（axis=0 按日期對齊）
-    # 增強：率先站回關鍵均線
-    reclaim_ma = ((C > P["MA5"]) & (C > P["MA10"]) & (P["Volume"] > 1.2 * P["Vol_MA5"])).astype(float)
-    f["resil"] = (0.30 * ((ex5 + 0.01) / 0.06).clip(0, 1) + 0.20 * hold_low + 0.15 * above
-                  + 0.15 * rs_3d_vs_bench + 0.20 * reclaim_ma).mul(idx_weak, axis=0)
-
-    # --- 超跌反彈 rebound 進階：加入爆量長黑後確認、島狀反轉、KD中段金叉、短均線翻揚 ---
-    oversold = np.maximum(np.maximum(((-P["Bias20"] - 8) / 12).clip(0, 1), ((35 - P["RSI"]) / 20).clip(0, 1)),
-                          ((25 - P["K"]) / 15).clip(0, 1))                                      # 負乖離/RSI/KD 超賣
-    # 極端超賣加分（月線負乖離 < -15% 或季線 < -20%）
-    extr_os = np.maximum(P.get("ExtrBias20", oversold * 0), P.get("ExtrBias60", oversold * 0))
-    oversold = np.maximum(oversold, 0.8 * extr_os)
-
-    reversal = np.maximum(np.maximum(0.7 * P["Hammer"], 0.7 * P["Engulf"]),
-                          0.8 * ((C > P["MA5"]) & (C > P["High3_prev"])).astype(float))         # 錘子/吞噬/率先站回5MA且破3日高
-    # 新增：爆量長黑後確認（聯發科型態）+ 島狀反轉 + KD中段金叉
-    if "CapitConfirm" in P:
-        reversal = np.maximum(reversal, 0.9 * P["CapitConfirm"])                                  # 恐慌爆量後隔日確認 = 強信號
-    if "IslandRev" in P:
-        reversal = np.maximum(reversal, 0.85 * P["IslandRev"])                                    # 島狀反轉/缺口回補
-    if "KD_MidGold" in P:
-        reversal = np.maximum(reversal, 0.6 * P["KD_MidGold"])                                    # KD 50 附近金叉 = 不是超賣鈍化
-
-    vol_t = (P["Volume"] / P["Vol_MA5"] - 1).clip(0, 1)
-    capit = ((P["DryCnt5"] >= 3) & (P["Volume"] >= 1.5 * P["Vol_MA5"]) & (C > P["Open"])).astype(float)   # 窒息量後爆量換手
-    # 底部背離加強：使用擴展版（RSI + MACD 雙重背離）
-    bull_div = np.maximum(P["BullDiv"], P.get("BullDivExt", P["BullDiv"]))
-    s1 = oversold * (0.4 * reversal + 0.2 * vol_t + 0.2 * np.maximum(bull_div, capit)
-                     + 0.1 * P.get("MA5_TurnUp", reversal * 0) + 0.1 * P.get("ResistAbsorb", reversal * 0))
-    s2 = 0.8 * ((f["resil"] > 0.5) & (C > P["MA5"]) & (C > P["High3_prev"]) & (P["Volume"] >= 1.5 * P["Vol_MA5"])).astype(float)
-    f["rebound"] = np.maximum(s1, s2).clip(0, 1)
+    f["setup"] = breakout   # 只留突破；pullback 細節規則已刪除（過擬合/換手高）
     return {k: v.astype(np.float32) for k, v in f.items()}
 
 
@@ -1471,7 +1439,7 @@ def _x_at(A, d, j) -> dict:
                 Low60_prev=A["L60"][d, j], Hi250p=A["H250"][d, j])
 
 
-def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 4):
+def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 18):  # Top15-20 分散取代 Top4
     """進場：隔日開盤。停損：結構破壞（或 ATR）。出場：TP1 分批 → 剩餘部位跌破 10MA / 追蹤停利；
     另有 頂背離、高檔爆量長上影、月線連 2 日失守（均於收盤判定、次日開盤執行）。
     反彈型（preset=反彈型）在空頭環境(lv==0)仍允許最多1檔小部位進場。"""
@@ -1487,8 +1455,8 @@ def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 4
     expo, sleeve_days, lv0_days = [], 0, 0
     start, end = max(start, 1), min(end, len(eng.idx))
     sleeve_prev = None
-    is_rebound = params.preset == REBOUND or params.preset == "反彈型"
-    max_by_lvl = {0: (1 if is_rebound else 0), 1: 2, 2: 4}       # 反彈型空頭允許1檔
+    entry_days = []  # 換手預算：近5日新進場上限
+    max_by_lvl = {0: 0, 1: max_pos // 2, 2: max_pos}  # regime 只作倉位縮放（中性減半），不全空手開關以外的做法
 
     def close_pos(p, d, px, reason, sleeve_on):
         nonlocal cash
@@ -1514,7 +1482,8 @@ def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 4
 
         # 1) 開盤進場（訊號來自前一日收盤）；倉位 = min(主動額度/4, 風險預算/停損距離, 現金)
         allowed = 0 if params.active <= 0 else min(max_pos, max_by_lvl[lv])
-        if len(pos) < allowed:
+        entry_days = [x for x in entry_days if d - x < 5]
+        if len(pos) < allowed and len(entry_days) < 6:  # 換手預算：5日內最多新進6檔
             held = {p["j"] for p in pos}
             for k in range(order.shape[1]):
                 if np.isnan(valid[d - 1, k]):
@@ -1535,7 +1504,7 @@ def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 4
                     continue
                 stop, R = plan["stop"], plan["R"]
                 equity = cash + sum(p["sh"] * float(Cf[d - 1, p["j"]]) for p in pos)
-                alloc = min(equity * params.active / max_pos, cash, equity * eng.risk_frac / max(R / fill, 1e-9))
+                alloc = min(equity * params.active / max_pos * 1.5, cash, equity * eng.risk_frac / max(R / fill, 1e-9))
                 sh = int(alloc / (fill * (1 + fee)))
                 if sh <= 0:
                     continue
@@ -1545,7 +1514,9 @@ def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 4
                 pos.append(dict(j=j, d0=d, fill=fill, stop=stop, tp1=plan["tp1"], R=R, sh=sh, sh0=sh, extra=0.0,
                                 scaled=False, atr=atr, hh=fill, ll=fill, kind=kind, flag=None, b20=0, b60=0,
                                 basis=plan["basis"], rr=plan["rr"]))
-                break
+                entry_days.append(d)
+                if len(pos) >= allowed or len(entry_days) >= 6:
+                    break
 
         # 2) 盤中出場（停損優先於停利；保守）
         for p in list(pos):
@@ -2288,13 +2259,13 @@ def latest_candidates(eng: Engine, params: Params, top: int = 10, exclude: set |
                         risk_pct=(fill - stop) / fill * 100, turnover_yi=turn5 / 1e8,
                         volume_lots=float(P["Volume"][code].iloc[-1]) / 1000,
                         bias5=float(P["Bias5"][code].iloc[-1]), bias20=float(P["Bias20"][code].iloc[-1]),
-                        k=float(P["K"][code].iloc[-1]), rsi=float(P["RSI"][code].iloc[-1]),
+                        k=float(P["K"][code].iloc[-1]) if "K" in P else float("nan"), rsi=float(P["RSI"][code].iloc[-1]) if "RSI" in P else float("nan"),
                         sub={k: float(eng.feats[k][code].iloc[-1]) * 100
-                             for k in ("trend", "compress", "mom", "rs", "main", "setup", "nh", "sector")}))
+                             for k in ("trend", "rs", "rsmulti", "obv", "main", "setup", "nh", "sector", "lowvol")}))
     eng.last_rejected = rejected
     out.sort(key=lambda r: r["final"], reverse=True)
     out = out[:max(top + 3, 12)]
-    if news_fn:
+    if False and news_fn:  # 新聞關鍵字加減分已刪除（無法回測）；news_fn 僅保留介面相容
         if hasattr(news_fn, "prefetch"):
             news_fn.prefetch([r["code"] for r in out])
         for r in out:
@@ -2351,74 +2322,6 @@ def detect_events(d: pd.DataFrame) -> list:
     if x["RSI"] > 75 and p["RSI"] <= 75: ev.append(("rsi_hot", "RSI 過熱(>75)"))
     if x["RSI"] < 30 and p["RSI"] >= 30: ev.append(("rsi_cold", "RSI 超賣(<30)"))
     return ev
-
-
-SCREEN_FLAGS = [
-    "多頭排列 (收盤>20MA>60MA)", "空轉多 (3日內站上月線)", "多頭擴大 (5>10>20>60MA)", "今日強勢漲停 (≥9.5%)",
-    "突破週線 (3日內站上5MA)", "突破月線 (3日內站上20MA)", "突破季線 (3日內站上60MA)", "創20日新高",
-    "VCP 收斂 (帶寬低檔+5日振幅<6%)", "窒息量縮 (量<20日均量60%)", "爆量攻擊 (量>5日均量1.5倍)",
-    "量價鎖碼 (CLV推力>0.15)", "MACD 紅柱", "RSI 50–70 健康動能", "KD 黃金交叉 (K>D 且 K<80)",
-    # ---- 反彈型專用篩選 ----
-    "反彈抗跌 (3日跌幅<大盤且站上季線)", "換手止跌 (爆量長黑後隔日確認)", "島狀反轉 (缺口被放量封閉)",
-    "短均線翻揚 (MA5止跌上勾+站上5MA)", "極端超賣 (月線負乖離>15%)", "KD中段金叉 (35~65黃金交叉)",
-    "底部RSI背離 (價低指標高)", "套牢消化 (碰壓力溫和吸量)",
-]
-# 前 15 個是通用型，後 8 個是反彈型專用
-REBOUND_FLAG_START = 15
-
-
-def snapshot(eng: Engine, preset: str) -> pd.DataFrame:
-    P = {k: v.tail(130) for k, v in eng.P.items()}
-    C = P["Close"]
-
-    def cross(a, b, k=3):
-        x = ((a > b) & (a.shift(1) <= b.shift(1))).astype(float)
-        return x.rolling(k).max().iloc[-1] > 0
-
-    last = lambda df: df.iloc[-1]
-    bench_3d_proxy = last(C).mean() * 0 + 0.0   # 無大盤資料時不影響篩選
-
-    flags = {
-        SCREEN_FLAGS[0]: last((C > P["MA20"]) & (P["MA20"] > P["MA60"])),
-        SCREEN_FLAGS[1]: cross(C, P["MA20"]),
-        SCREEN_FLAGS[2]: last((P["MA5"] > P["MA10"]) & (P["MA10"] > P["MA20"]) & (P["MA20"] > P["MA60"])),
-        SCREEN_FLAGS[3]: last(P["pct"]) >= 9.5,
-        SCREEN_FLAGS[4]: cross(C, P["MA5"]),
-        SCREEN_FLAGS[5]: cross(C, P["MA20"]),
-        SCREEN_FLAGS[6]: cross(C, P["MA60"]),
-        SCREEN_FLAGS[7]: last(C > P["High20_prev"]),
-        SCREEN_FLAGS[8]: last((P["BB_Pct"] <= 0.25) & (P["Range5"] < 6)),
-        SCREEN_FLAGS[9]: last(P["Volume"] < P["Vol_MA20"] * 0.6),
-        SCREEN_FLAGS[10]: last(P["Volume"] > P["Vol_MA5"] * 1.5),
-        SCREEN_FLAGS[11]: last(P["CLV5"] > 0.15),
-        SCREEN_FLAGS[12]: last(P["MACD_Hist"] > 0),
-        SCREEN_FLAGS[13]: last((P["RSI"] >= 50) & (P["RSI"] <= 70)),
-        SCREEN_FLAGS[14]: last((P["K"] > P["D"]) & (P["K"] < 80)),
-        # ---- 反彈型專用（需要新指標欄位，不存在時用 False 代替）----
-        SCREEN_FLAGS[15]: (last(P["CapitConfirm"]) > 0 if "CapitConfirm" in P else
-                           last((C.pct_change().rolling(3).sum() * 100 > -15) & (C > P["MA60"]))),
-        SCREEN_FLAGS[16]: (last(P["CapitConfirm"]) > 0 if "CapitConfirm" in P else last((C > P["Open"]) & (P["Volume"] > P["Vol_MA20"] * 2))),
-        SCREEN_FLAGS[17]: (last(P["IslandRev"]) > 0 if "IslandRev" in P else last((C > P["MA20"]) & (P["Volume"] > P["Vol_MA5"] * 1.2))),
-        SCREEN_FLAGS[18]: (last(P["MA5_TurnUp"]) > 0 if "MA5_TurnUp" in P else cross(C, P["MA5"])),
-        SCREEN_FLAGS[19]: (last(P["ExtrBias20"]) > 0 if "ExtrBias20" in P else last(P["Bias20"] < -15)),
-        SCREEN_FLAGS[20]: (last(P["KD_MidGold"]) > 0 if "KD_MidGold" in P else last((P["K"] > P["D"]) & (P["K"] >= 35) & (P["K"] <= 65))),
-        SCREEN_FLAGS[21]: (last(P["BullDivExt"]) > 0 if "BullDivExt" in P else last(P["BullDiv"]) > 0),
-        SCREEN_FLAGS[22]: (last(P["ResistAbsorb"]) > 0 if "ResistAbsorb" in P else last((C >= P["Open"]) & (P["Volume"] < P["Vol_MA5"] * 1.5) & (C < P["MA60"] * 1.02))),
-    }
-    out = pd.DataFrame({
-        "close": last(C), "pct": last(P["pct"]), "volume_lots": last(P["Volume"]) / 1000,
-        "turnover_yi": last(P["Turnover_MA5"]) / 1e8, "bias5": last(P["Bias5"]), "bias20": last(P["Bias20"]),
-        "K": last(P["K"]), "RSI": last(P["RSI"]), "score": last(eng.scores[preset]),
-        "liquid": last(eng.liquid), "eligible": last(eng.elig),
-        "drop_pct": last(P["DropFromPeak"]) if "DropFromPeak" in P else np.nan,
-        "bias60": last(P["Bias60"]) if "Bias60" in P else np.nan,
-    })
-    for k, v in flags.items():
-        try:
-            out[k] = pd.array(v, dtype=bool) if hasattr(v, "__iter__") and not isinstance(v, str) else bool(v)
-        except Exception:
-            out[k] = False
-    return out
 
 
 def bull_bear_checks(d: pd.DataFrame, chip: dict | None = None, rev_yoy: float | None = None) -> dict:
@@ -2518,12 +2421,7 @@ NAME_MAP = {c: n for v in SECTORS.values() for c, n, _ in v}
 TAG_MAP = {c: t for v in SECTORS.values() for c, _, t in v}
 
 PORTFOLIO_FILE = STATE_DIR / "portfolio.json"
-DEFAULT_PORTFOLIO = [
-    {"code": "2330", "cost": 950.0, "shares": 1000, "date": "2026-09-15"},
-    {"code": "3189", "cost": 115.0, "shares": 5000, "date": "2026-09-20"},
-    {"code": "3653", "cost": 820.0, "shares": 1000, "date": "2026-09-22"},
-    {"code": "1513", "cost": 165.0, "shares": 6000, "date": "2026-09-25"},
-]
+DEFAULT_PORTFOLIO = []  # 已移除硬寫個人持股（公開 repo 隱私）；持股請用 PORTFOLIO_JSON 環境變數
 
 
 def load_portfolio() -> list:
@@ -2536,7 +2434,7 @@ def load_portfolio() -> list:
     try:
         return json.loads(PORTFOLIO_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return [] if os.environ.get("TQ_HEADLESS") else [dict(x) for x in DEFAULT_PORTFOLIO]
+        return []
 
 
 def save_portfolio(rows: list):
@@ -2823,7 +2721,7 @@ def build_alerts(eng: Engine, params: Params, ctx: dict) -> list:
             elif nw.get("pos"):
                 chip_txt += f"正面新聞{nw['pos']}則 "
             out.append(Alert(f"cand|{date_s}|{c['code']}", "cand",
-                             f"🆕 推薦#{i} {lab(c['code'])}［{c['group'] or '—'}］最終分{c['final']:.0f}（技術{c['score']:.0f} 主力{c['bonus']:+.0f} 新聞{c['news_bonus']:+.0f}）\n"
+                             f"🆕 推薦#{i} {lab(c['code'])}［{c['group'] or '—'}］最終分{c['final']:.0f}（技術{c['score']:.0f} 主力{c['bonus']:+.0f}）\n"
                              f"收 {c['close']:.2f}｜停損 {c['stop']:.2f}（{c['basis']}）｜TP1 {tp_txt}（{c['rr']:.1f}R）TP2 {c['tp2']:.2f}｜風險 {c['risk_pct']:.1f}%\n"
                              f"建議 {size['lots']}張{size['odd']}股 ≈ {size['amount']:,.0f}元\n"
                              f"{chip_txt}\nhttps://tw.stock.yahoo.com/quote/{c['code']}"))
@@ -3123,7 +3021,7 @@ def run_scan_cycle(get_prices_fn, meta_fn, inst_fn, news_loader):
     eng, _, notes = build_engine_core(meta, n, SCAN_EXCL, 35.0, 1.5, 4.0, 6.0, 15.0, 0.6, 0.10, rp / 100.0,
                                       use_intraday, get_prices_fn, inst_fn=inst_fn, keep_rows=340)
     params = ensure_learned(eng, params)
-    nf = make_news_fn(names, news_loader, float(os.environ.get("NEWS_WEIGHT", "1")))
+    nf = None  # 新聞加減分已刪除
     ctx = assemble_ctx(meta, market, names, eng, params, get_prices_fn, cap, rp,
                        float(os.environ.get("CHIP_WEIGHT", "1")), load_portfolio(), load_watchlist(), news_fn=nf)
     alerts = build_alerts(eng, params, ctx)
@@ -3339,12 +3237,12 @@ import plotly.graph_objects as go
 import streamlit as st
 
 _T0 = time.perf_counter()      # 本次載入計時（顯示在側邊欄最下方）
-st.set_page_config(page_title="台股量化操盤決策系統", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="台股量化操盤決策系統", layout="wide", initial_sidebar_state="collapsed")
 
 st.markdown("""
 <style>
 html, body, [data-testid="stAppViewContainer"], .stApp {background:#080c14 !important; color:#fff !important;}
-[data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child {background:#0b0f19 !important; border-right:1px solid rgba(79,172,254,.25) !important;}
+[data-testid="stSidebar"], [data-testid="stCollapsedControl"] {display:none !important;}  /* 左側面板已移除 */
 p, span, label, h1, h2, h3, h4, h5, h6, li {color:#fff !important;}
 a {color:#38bdf8 !important;}
 div[data-baseweb="select"] > div {background:#0f172a !important; border:1px solid #334155 !important; border-radius:8px !important;}
@@ -3373,60 +3271,29 @@ div[data-testid="stMetricLabel"] {color:#94a3b8 !important;}
 """, unsafe_allow_html=True)
 
 # ============================================================================
-# 側邊欄
+# 參數常數區（原左側面板控件已移除，參數寫死於此；cache key 只剩資料日期）
 # ============================================================================
-sb = st.sidebar
-sb.markdown("### 資金與風控")
-capital = sb.number_input("總操作資金 (TWD)", 50_000, 50_000_000, 1_000_000, 50_000)
-risk_pct = sb.slider("單筆最大承受風險 (%)", 0.5, 5.0, 1.5, 0.1)
-sb.markdown("### 股票池與過濾")
-MEM_LIMIT_MB = int(os.environ.get("MEM_LIMIT_MB", "700"))      # Streamlit Cloud 用預設；Hugging Face Space 在 Secrets 設 MEM_LIMIT_MB=14000
-BIG = MEM_LIMIT_MB >= 4000                                     # 大記憶體模式：完整功能、較大股票池與完整歷史
-n_universe = sb.select_slider("網站內股票池（當日成交值前 N 檔" + ("" if BIG else "；更大的池請用「排程全市場掃描」") + "）",
-                              [100, 150, 200, 300, 400, 500] + ([800, 1000, 1500, 2000] if BIG else []), value=(800 if BIG else 200))
-excl = sb.multiselect("排除產業", ["金融保險業", "航運業", "水泥工業", "食品工業", "貿易百貨業", "觀光餐旅", "塑膠工業", "造紙工業"],
-                      default=["金融保險業", "航運業", "水泥工業"])
-min_price = sb.number_input("最低股價", 1.0, 500.0, 35.0, 1.0)
-min_turn_yi = sb.number_input("5日均成交值下限（億）", 0.1, 20.0, 1.5, 0.1)
-min_amp = sb.number_input("20日振幅下限 (%)", 0.0, 30.0, 4.0, 0.5, help="太高會把台積電等低波動權值股擋掉；它們是 0050 上漲的主力。")
-bias5_max, bias20_max = 6.0, 15.0   # 乖離上限改由 walk-forward 在「嚴/中/寬」三檔中挑選
-sb.markdown("### 交易成本")
-fee_disc = sb.slider("手續費折扣（0.6 = 6折）", 0.2, 1.0, 0.6, 0.02)
-slip_pct = sb.slider("單邊滑價 (%)", 0.0, 0.5, 0.10, 0.05)
-sb.markdown("### 股票池來源（兩階段，省記憶體）")
-use_lite = sb.checkbox("⚡ 使用排程預先算好的資料（最快、最省記憶體，股票池照排程的大池）", value=True,
-                       help="網站直接讀 GitHub 排程算好的結果（全部頁面都能用），不用自己下載價格和計算。"
-                            "取消勾選才會由網站自己下載與計算（較慢、較吃記憶體，股票池受下面設定限制）。")
-use_short = sb.checkbox("只分析『排程掃描挑出的強勢名單』（約200檔）", value=not BIG,
-                        help="第一階段由 GitHub Actions 掃全市場，挑出技術分最高的強勢股；網站只載入這份名單做細部分析。沒有掃描結果時自動改用成交值前 N 檔。")
-extra_txt = sb.text_area("額外加入代碼（可貼上你在 Yahoo／玩股網／Goodinfo 等網站選出的股票）", value="", height=70,
-                         help="4 位數代碼，用逗號、空白或換行分隔；一定會被納入分析。")
-sb.markdown("### 即時性、主力與新聞")
-use_intraday = sb.checkbox("排名使用盤中未收盤K線", value=False,
-                           help="關閉=盤中只用已收盤資料排名（與回測一致，較穩定）；持股與自選股警示永遠使用最新價格。")
-chip_weight = sb.slider("主力（外資+投信近5日）即時加減分權重", 0.0, 1.5, 1.0, 0.1,
-                        help="近5日買賣超占成交值比，最多約 ±10 分。歷史逐日主力資料已另外進入回測。")
-news_weight = sb.slider("新聞加減分權重（避雷為主）", 0.0, 1.5, 1.0, 0.1,
-                        help="Google News 近7日標題的利多/利空關鍵字，-6~+3 分；無法回測，只作輔助。")
-obj_mode = sb.selectbox("Walk-forward 最佳化目標", list(OBJ_MODES), format_func=lambda k: OBJ_MODES[k],
-                        help="預設以『贏過大盤』為第一目標。選『勝率優先』會偏好勝率高、但須贏大盤且期望值為正的參數。")
-BEAR_LABELS = {"auto": "由驗證決定（牛市樣本多時，常選『空頭續抱大盤』）", "cash": "大盤空頭時全部空手（保本優先，牛市可能略輸大盤）",
-               "hold": "空頭仍持有大盤（不輸大盤，但空頭會跟著跌）"}
-bear_policy = sb.selectbox("大盤空頭時的資金政策", list(BEAR_LABELS), format_func=lambda k: BEAR_LABELS[k],
-                           help="空頭＝加權指數同時跌破月線與季線。要重新按「在網站內執行 Walk-Forward」才會套用。")
+capital = 1_000_000
+risk_pct = 1.5
+MEM_LIMIT_MB = int(os.environ.get("MEM_LIMIT_MB", "700"))
+BIG = MEM_LIMIT_MB >= 4000
+n_universe = 800 if BIG else 200
+excl = ["金融保險業", "航運業", "水泥工業"]
+min_price, min_turn_yi, min_amp = 35.0, 1.5, 4.0
+bias5_max, bias20_max = 6.0, 15.0
+fee_disc, slip_pct = 0.6, 0.10
+use_lite = True            # 預設只走排程 lite bundle，網站不下載全市場
+use_short = not BIG
+extra_txt = ""
+use_intraday = False
+chip_weight = 1.0
+news_weight = 0.0          # 新聞關鍵字加減分已刪除
+obj_mode = "balanced"
+bear_policy = "auto"
 os.environ["BEAR_POLICY"] = bear_policy
-sb.markdown("### Walk-forward")
-train_days = sb.slider("訓練視窗（交易日）", 150, 400, 250, 10)
-test_days = sb.slider("測試視窗（交易日）", 40, 120, 80, 10)
-n_bt = sb.slider("Walk-Forward 用的股票數（暫時載入，跑完釋放）", 60, 600 if BIG else 250, 300 if BIG else 120, 10)
-RR_MIN = sb.slider("風報比下限 R:R（第一目標空間 ÷ 停損距離）", 1.2, 3.0, float(RR_MIN), 0.1,
-                   help="低於此值的交易不進場。1.5~2 是常用範圍；越高訊號越少、單筆越划算。")
-if sb.button("🔄 重新抓取最新資料"):
-    st.cache_data.clear()
-    st.cache_resource.clear()
-    for k in ("wf", "final_params"):
-        st.session_state.pop(k, None)
-    st.rerun()
+train_days, test_days = 250, 80
+n_bt = 300 if BIG else 120
+# RR_MIN 沿用上方環境變數預設 1.5
 
 # ============================================================================
 # 記憶體保護、資料載入（快取有上限）＋ 交易時段每 20 分鐘自動更新
@@ -3437,12 +3304,13 @@ WEB_ROWS = 1000 if BIG else 300              # 網站內引擎只保留最近 30
 
 _rss = rss_mb()
 if _rss > MEM_LIMIT_MB:
-    st.cache_data.clear()
-    st.cache_resource.clear()
+    # 降級而非 clear 全部 cache（避免全量重建 thrash）：強制 lite 路徑並釋放暫存
+    use_lite = True
     trim_memory()
-    st.toast(f"記憶體 {_rss:,.0f} MB 偏高，已自動釋放快取並重新載入。")
+    if not st.session_state.get("_mem_degraded"):
+        st.session_state["_mem_degraded"] = True
+        st.toast(f"記憶體 {_rss:,.0f} MB 偏高，已降級為只讀排程預計算資料。")
     _rss = rss_mb()
-sb.caption(f"🧠 記憶體 {_rss:,.0f} MB（超過 {MEM_LIMIT_MB} MB 會自動清快取；Streamlit 免費方案保證只有約 690 MB）")
 
 
 def bucket_key() -> str:
@@ -3521,12 +3389,12 @@ def build_engine(ekey, n, excl_t, min_price, min_turn_yi, min_amp, b5, b20, fee_
     return out
 
 
-PAGES = ["🎯 每日決策與推薦", "💼 持股健檢與換股", "🌐 族群多空儀表板", "🧪 Walk-Forward 驗證與風險",
-         "🛠️ 15 項全景篩選器", "🔭 排程全市場掃描", "🔔 推播與自選股監控"]
-st.session_state.setdefault("page", PAGES[5] if (get_secret("STATE_BASE_URL") and not BIG) else PAGES[0])   # 有排程結果時預設先看輕量頁
+PAGES = ["🎯 每日決策與推薦", "🌐 族群多空儀表板", "🧪 Walk-Forward 驗證與風險",
+         "🔭 排程全市場掃描", "🔔 推播與自選股監控"]  # 持股健檢與換股、全景篩選器已移除
+st.session_state.setdefault("page", PAGES[3] if (get_secret("STATE_BASE_URL") and not BIG) else PAGES[0])   # 有排程結果時預設先看輕量頁
 page = st.radio("頁面", PAGES, horizontal=True, label_visibility="collapsed", key="page")   # 一次只執行一頁，省記憶體與運算
 
-if page != PAGES[5]:
+if page != PAGES[3]:
     bucket = bucket_key()
     _lm = lite_meta_cached() if use_lite else None
     _lite_ok = False
@@ -3563,7 +3431,7 @@ if page != PAGES[5]:
             st.info("這通常是 Yahoo（yfinance）暫時擋住了網站的連線。**建議改用「預先算好的資料」**，網站就完全不用連 Yahoo：\n\n"
                     "1. GitHub → Actions → scan → Run workflow（勾選強制掃描），等它跑完；\n"
                     "2. Streamlit → Manage app → Settings → Secrets 確認有 `STATE_BASE_URL`；\n"
-                    "3. 回到網站，側邊欄勾選「⚡ 使用排程預先算好的資料」，重新整理。")
+                    "3. 回到網站，重新整理頁面（網站預設只讀排程預計算資料）。")
             st.stop()
     st.session_state["loaded_bucket"] = bucket
 
@@ -3574,7 +3442,7 @@ if page != PAGES[5]:
     regime_lvl = int(eng.regime_lvl[-1])
     regime_ok = regime_lvl > 0
     chip_fn = make_chip_fn(meta["chips"], chip_weight)
-    news_fn = make_news_fn(NAMES, lambda code, name: load_news(f"{name} {code}"), news_weight, store=news_store())
+    news_fn = None  # 新聞加減分已刪除
 
     wf = st.session_state.get("wf")
     params = st.session_state.get("final_params") or load_best_params(fetch=remote_state) or Params()
@@ -3626,9 +3494,12 @@ if page != PAGES[5]:
 
     auto_tick()
 
-    ctx = assemble_ctx(meta, ALL_MARKET, NAMES, eng, params, get_px, capital, risk_pct, chip_weight,
-                       portfolio_rows, watch_codes, news_fn=news_fn)
-    alerts = build_alerts(eng, params, ctx)
+    # lazy：只有推播頁需要 ctx/alerts，其餘頁面不跑 assemble_ctx/build_alerts
+    ctx, alerts = {}, []
+    if page == PAGES[4]:
+        ctx = assemble_ctx(meta, ALL_MARKET, NAMES, eng, params, get_px, capital, risk_pct, chip_weight,
+                           portfolio_rows, watch_codes, news_fn=None)
+        alerts = build_alerts(eng, params, ctx)
 
     cfg_now = cur_cfg()
     configured = bool((cfg_now["tg_token"] and cfg_now["tg_chat"]) or cfg_now["line_token"])
@@ -3647,7 +3518,7 @@ else:
     @st.fragment(run_every=REFRESH_TICK_SEC)
     def viewer_tick():
         st.caption(f"⏱ 輕量檢視（不載入引擎）｜每 5 分鐘檢查新結果｜台北時間 {now_tw():%H:%M:%S}｜"
-                   "要看個股K線、持股健檢、Walk-Forward 等功能，請切換上方頁面（會載入引擎，較耗記憶體）")
+                   "要看個股K線、Walk-Forward 等功能，請切換上方頁面（會載入引擎，較耗記憶體）")
         if st.session_state.get("_viewer_t") != bucket_key():
             st.session_state["_viewer_t"] = bucket_key()
             st.rerun()
@@ -3716,9 +3587,9 @@ if page == PAGES[0]:
                    + ("" if wf["final_ok"] else "　⚠ 最近視窗交易數不足，改用預設參數"))
     else:
         st.warning("尚未執行 Walk-Forward 驗證，目前使用" + ("上次儲存的參數" if load_best_params() else "預設參數")
-                   + "，**績效未經本次樣本外檢驗**。請到「🧪 Walk-Forward 驗證」分頁執行。")
+                   + "，**績效未經本次樣本外檢驗**。驗證由 GitHub Actions 排程執行。")
 
-    cands = latest_candidates(eng, params, top=10, exclude=meta["punish"], chip_fn=chip_fn, news_fn=news_fn)
+    cands = latest_candidates(eng, params, top=18, exclude=meta["punish"], chip_fn=chip_fn)  # Top18 分散
     if not cands:
         st.warning("今日沒有標的同時通過流動性、趨勢、乖離與分數門檻。空手也是一種部位。")
     else:
@@ -3738,11 +3609,11 @@ if page == PAGES[0]:
             <div style="text-align:right;">
               <div style="font-size:34px;font-weight:900;">{t1['close']:.2f}</div>
               <div style="font-size:17px;font-weight:700;color:{'#ef4444' if t1['pct']>=0 else '#22c55e'} !important;">{'▲' if t1['pct']>=0 else '▼'} {t1['pct']:+.2f}%</div>
-              <div style="font-size:14px;color:#38bdf8 !important;font-weight:700;">最終分 {t1['final']:.1f}＝技術 {t1['score']:.1f} {t1['bonus']:+.1f} 主力 {t1['news_bonus']:+.1f} 新聞（{params.preset}）</div></div></div>
+              <div style="font-size:14px;color:#38bdf8 !important;font-weight:700;">最終分 {t1['final']:.1f}＝技術 {t1['score']:.1f} {t1['bonus']:+.1f} 主力 新聞（{params.preset}）</div></div></div>
           <div class="rating-box">
             <div><div class="rl">趨勢</div><div class="rv">{subs['trend']:.0f}</div></div>
-            <div><div class="rl">波動收斂</div><div class="rv">{subs['compress']:.0f}</div></div>
-            <div><div class="rl">動能</div><div class="rv">{subs['mom']:.0f}</div></div>
+            <div><div class="rl">RS多期</div><div class="rv">{subs['rsmulti']:.0f}</div></div>
+            <div><div class="rl">OBV斜率</div><div class="rv">{subs['obv']:.0f}</div></div>
             <div><div class="rl">相對強度</div><div class="rv">{subs['rs']:.0f}</div></div>
             <div><div class="rl">主力</div><div class="rv">{subs['main']:.0f}</div></div>
             <div><div class="rl">逼近新高</div><div class="rv">{subs['nh']:.0f}</div></div>
@@ -3765,11 +3636,6 @@ if page == PAGES[0]:
         st.caption(f"停損依據：{t1['basis']}　｜　TP2 {t1['tp2']:.2f}　｜　出場框架：+1R 停損移到保本 → 到 TP1 先賣 {params.partial:.0%} → "
                    f"剩餘部位跌破 10MA 或追蹤停利出清；頂背離、高檔爆量長上影、月線連 2 日失守，次日開盤出清；持股上限 {params.hold} 日。")
         st.caption(f"族群：{t1['group'] or '—'}　｜　" + chip_line(code, t1["chip"]))
-        nw = t1.get("news") or {}
-        if nw.get("items"):
-            with st.expander(f"📰 近 7 日新聞（利多 {nw['pos']} / 利空 {nw['neg']}，關鍵字計分，僅供參考）"):
-                for it in nw["items"]:
-                    st.markdown(f"- [{it['title']}]({it['link']})")
         if len(calib):
             band = pd.cut([t1["score"]], [0, 55, 65, 75, 85, 101], right=False, labels=["<55", "55-65", "65-75", "75-85", "85+"])[0]
             if band in calib.index:
@@ -3780,12 +3646,12 @@ if page == PAGES[0]:
                         use_container_width=True)
 
         st.markdown("---")
-        st.markdown("#### 🎯 第 2～10 名")
+        st.markdown("#### 🎯 第 2～18 名（分散持股候選）")
         rows = []
         for i, c in enumerate(cands[1:], start=2):
             det = c["chip"]
             rows.append({"名次": i, "標的": label(c["code"]), "最終分": round(c["final"], 1), "技術分": round(c["score"], 1),
-                         "主力加減": round(c["bonus"], 1), "新聞加減": round(c["news_bonus"], 1), "族群": c["group"], "收盤": c["close"], "漲跌%": round(c["pct"], 2), "停損": c["stop"],
+                         "主力加減": round(c["bonus"], 1), "族群": c["group"], "收盤": c["close"], "漲跌%": round(c["pct"], 2), "停損": c["stop"],
                          "TP1": c["tp"], "TP2": c["tp2"], "風報比": round(c["rr"], 1), "停損依據": c["basis"], "風險%": round(c["risk_pct"], 2),
                          "外資5日(張)": round(det["foreign"] / 1000) if "foreign" in det else None,
                          "投信5日(張)": round(det["trust"] / 1000) if "trust" in det else None,
@@ -3805,94 +3671,9 @@ if page == PAGES[0]:
     st.caption("⚠ 以上為量化規則產出的輔助資訊，不是投資建議；實際下單前請自行確認消息面、處置/注意公告與流動性。")
 
 # ============================================================================
-# Tab 2：持股
-# ============================================================================
-if page == PAGES[1]:
-    st.markdown("### 💼 持股健檢與換股（存於 portfolio.json）")
-    base = pd.DataFrame(portfolio_rows) if portfolio_rows else pd.DataFrame(columns=["code", "cost", "shares", "date"])
-    for col in ("code", "cost", "shares", "date"):
-        if col not in base:
-            base[col] = None
-    base["code"] = base["code"].astype(str).str.strip()
-    base.insert(1, "name", base["code"].map(lambda c: NAMES.get(c, "（查無名稱，請確認代碼）")))
-    edited = st.data_editor(base[["code", "name", "cost", "shares", "date"]], num_rows="dynamic", use_container_width=True,
-                            key="port_editor",
-                            column_config={"code": "代碼", "name": st.column_config.TextColumn("名稱（自動帶入）", disabled=True),
-                                           "cost": st.column_config.NumberColumn("成本", format="%.2f"),
-                                           "shares": st.column_config.NumberColumn("股數", step=1000),
-                                           "date": "買進日(YYYY-MM-DD)"})
-    if st.button("💾 儲存持股"):
-        rows_new = (edited[["code", "cost", "shares", "date"]].dropna(subset=["code"])
-                    .replace({np.nan: None}).to_dict("records"))
-        st.session_state["portfolio"] = rows_new
-        save_portfolio(rows_new)
-        st.success("已儲存。")
-
-    recs = edited.replace({np.nan: None}).to_dict("records")
-    codes_h = [str(r.get("code") or "").strip() for r in recs if str(r.get("code") or "").strip()]
-    need = [c for c in codes_h if c not in ctx["ind_map"]]
-    ind_h = {**ctx["ind_map"], **(get_ind_map(need, ALL_MARKET, get_px) if need else {})}
-    hold_rows, health = [], {}
-    for r in recs:
-        c = str(r.get("code") or "").strip()
-        if not c:
-            continue
-        d = ind_h.get(c)
-        if d is None or len(d) < 65:
-            hold_rows.append({"標的": label(c), "警訊": "無法取得足夠的價格資料"})
-            continue
-        h = holding_health(d, params)
-        cost = float(r.get("cost") or 0)
-        shares = float(r.get("shares") or 0)
-        pnl = (h["close"] / cost - 1) * 100 if cost else np.nan
-        try:
-            days_held = (pd.Timestamp(d.index[-1]) - pd.Timestamp(str(r.get("date"))[:10])).days
-        except Exception:
-            days_held = None
-        health[c] = dict(h, pnl=pnl, days=days_held)
-        cd = chip_dict(c) or {}
-        hold_rows.append({"標的": label(c), "現價": round(h["close"], 2), "成本": cost, "未實現%": round(pnl, 2),
-                          "損益(元)": round((h["close"] - cost) * shares), "弱勢分": h["weak"],
-                          "警訊": "、".join(h["flags"]) or "—", "結構停損價": h["stop"], "停損依據": h["basis"], "TP1": None if not np.isfinite(h["tp"]) else h["tp"], "持有天數": days_held,
-                          "外資5日(張)": round(cd["foreign"] / 1000) if "foreign" in cd else None,
-                          "投信5日(張)": round(cd["trust"] / 1000) if "trust" in cd else None})
-    if hold_rows:
-        st.dataframe(pd.DataFrame(hold_rows), use_container_width=True, hide_index=True)
-        st.caption("現價含盤中最新成交（若盤中）；弱勢分：跌破月線+2（連2日再+1）、月線下彎+1、跌破季線+2、RSI<45 +1、頂背離+2、高檔爆量長上影/長黑+3、跌破結構停損+3。")
-
-    st.markdown("#### 換股建議")
-    cands_p = latest_candidates(eng, params, top=3, exclude=meta["punish"], chip_fn=chip_fn)
-    if not health:
-        st.info("尚無持股。")
-    elif not cands_p:
-        st.info("今日無合格新標的，不需要換股。")
-    else:
-        top = cands_p[0]
-        if top["code"] in health:
-            st.success(f"今日首選 {label(top['code'])} 已在持股中。")
-        else:
-            wc, wh = max(health.items(), key=lambda kv: (kv[1]["weak"], -(kv[1]["pnl"] if pd.notna(kv[1]["pnl"]) else 0)))
-            rt = eng.costs.round_trip * 100
-            if wh["weak"] >= 2 and regime_ok:
-                st.error(f"建議評估：賣出 **{label(wc)}**（弱勢分 {wh['weak']}：{'、'.join(wh['flags'])}），"
-                         f"隔日開盤換入 **{label(top['code'])}**（最終分 {top['final']:.1f}）。換股來回成本約 {rt:.2f}%，"
-                         "請確認新標的預期優勢大於成本。")
-                if st.button(f"🔄 記錄換股：賣 {label(wc)} → 買 {label(top['code'])}"):
-                    rows_p = st.session_state["portfolio"]
-                    for r in rows_p:
-                        if str(r.get("code") or "").strip() == wc:
-                            r["code"], r["cost"], r["date"] = top["code"], round(top["close"], 2), data_date
-                    save_portfolio(rows_p)
-                    st.success("已更新 portfolio.json（實際成交價請自行修正）。")
-                    st.rerun()
-            else:
-                st.success(f"持股沒有明顯轉弱訊號（最弱：{label(wc)}，弱勢分 {wh['weak']}），"
-                           f"不建議為了換股支付約 {rt:.2f}% 的來回成本。" + ("" if regime_ok else " 大盤偏弱，也不新進場。"))
-
-# ============================================================================
 # Tab 3：族群
 # ============================================================================
-if page == PAGES[2]:
+if page == PAGES[1]:
     st.markdown("### 🌐 族群多空儀表板（真實價量 + 官方籌碼/營收；沒資料就不顯示）")
     st.markdown("##### 📊 族群強弱排行（依產業別，股票池真實價量統計；越上面越強）")
     stab = eng_memo(eng, "sector_table", lambda: sector_table(eng, NAMES))
@@ -3949,38 +3730,15 @@ if page == PAGES[2]:
 # ============================================================================
 # Tab 4：驗證（Walk-Forward 結果以小型 JSON 保存；暫時引擎用完即釋放，網站不常駐大引擎）
 # ============================================================================
-if page == PAGES[3]:
+if page == PAGES[2]:
     st.markdown("### 🧪 Walk-Forward 驗證與風險")
     st.caption("做法：滾動視窗——用訓練期挑參數（權重預設、進場門檻、乖離寬鬆度、主動比例、空頭做法、分批停利），"
                "再拿『沒看過的』測試期驗證，最後把所有測試期串起來看樣本外績效。為了降低過擬合：候選參數只有 "
                f"{len(make_combos(DEFAULT_GRID))} 組；挑參數時把訓練期切成 3 段，要求『每一段都贏大盤』（平均−0.5×標準差）；"
                "回測含手續費、證交稅、滑價，隔日開盤進場、跳空≥5% 不追，同日停損優先於停利。")
-    cb1, cb2 = st.columns([1, 2])
-    run_local = cb1.button("▶ 在網站內執行（暫時載入 4 年資料，跑完即釋放）")
-    cb2.caption(f"股票數 {n_bt}、訓練 {train_days} 日／測試 {test_days} 日、目標「{OBJ_MODES[obj_mode]}」。"
-                "更大的股票池或定期自動重跑，請用 GitHub Actions 的 walkforward 工作（結果會自動出現在這一頁）。")
-    if run_local:
-        if rss_mb() > int(os.environ.get("WF_MEM_MB", str(int(MEM_LIMIT_MB * 0.56) if BIG else 560))):
-            st.error(f"目前記憶體 {rss_mb():,.0f} MB 偏高，為避免網站被系統重啟，請先在側邊欄調低股票池，或改用 GitHub Actions 執行。")
-        else:
-            bar = st.progress(0.0, text="載入 4 年資料並回測中…")
-            try:
-                pack, wnotes = run_wf_local(meta, n_bt, list(excl), risk_pct, fee_disc, slip_pct, train_days, test_days,
-                                            obj_mode, progress=lambda x: bar.progress(x))
-            except Exception as e_:
-                pack, wnotes = None, [f"執行失敗：{e_}"]
-            bar.empty()
-            if pack is None:
-                st.error("無法完成驗證（資料不足或下載失敗）。" + "；".join(wnotes[:2]))
-            else:
-                st.session_state["wf_pack"] = pack
-                st.session_state["final_params"] = Params(**{k: v for k, v in pack["final_params"].items() if k in Params.__dataclass_fields__})
-                _w, _x = wf_unpack(pack)
-                save_best_params(st.session_state["final_params"], verdict(_w, _x["bench_ret"])[0])
-                st.rerun()
-
+    st.caption("Walk-Forward 只在 GitHub Actions 排程執行（每週自動更新），網站只顯示結果，不在網站端跑回測。")
     pack = st.session_state.get("wf_pack")
-    src_note = "本次在網站內執行"
+    src_note = "排程執行"
     if pack is None:
         pack = remote_state("wf_full.json")
         src_note = "GitHub Actions 每週自動執行"
@@ -4083,39 +3841,7 @@ if page == PAGES[3]:
                              "reason": "出場原因", "days": "持有日", "net_pct": "淨損益%", "r_mult": "R倍數", "fold": "折"}).round(2),
                     use_container_width=True, hide_index=True)
     else:
-        st.info("尚無驗證結果。按上方按鈕在網站內執行，或到 GitHub Actions 手動執行 walkforward（之後每週六自動更新）。")
-
-# ============================================================================
-# Tab 5：篩選器
-# ============================================================================
-if page == PAGES[4]:
-    st.markdown("### 🛠️ 23 項全景篩選器（15 通用 + 8 反彈型專用；對整個流動性股票池，不受推薦過濾影響）")
-    snap = eng_memo(eng, ("snap", params.preset), lambda: snapshot(eng, params.preset))
-    snap = snap[snap["liquid"]]
-    chosen = []
-    with st.expander("勾選條件（全部 AND）", expanded=True):
-        cols = st.columns(3)
-        for i, name in enumerate(SCREEN_FLAGS):
-            if cols[i % 3].checkbox(name, key=f"scr_{i}"):
-                chosen.append(name)
-        s1, s2 = st.columns(2)
-        mb5 = s1.slider("5MA 乖離上限 (%)", 1.0, 15.0, 15.0, 0.5, key="scr_b5")
-        mb20 = s2.slider("20MA 乖離上限 (%)", 3.0, 40.0, 40.0, 1.0, key="scr_b20")
-    res = snap.copy()
-    for name in chosen:
-        if name in res.columns:
-            res = res[res[name]]
-    res = res[(res["bias5"] <= mb5) & (res["bias20"] <= mb20)].sort_values("score", ascending=False)
-    if res.empty:
-        st.warning("沒有符合的標的，請放寬條件。")
-    else:
-        show = pd.DataFrame({"標的": [label(c) for c in res.index], "分數": res["score"].round(1), "收盤": res["close"].round(2),
-                             "漲跌%": res["pct"].round(2), "成交(張)": res["volume_lots"].round(0).astype(int),
-                             "5日均額(億)": res["turnover_yi"].round(2), "5MA乖離%": res["bias5"].round(2),
-                             "20MA乖離%": res["bias20"].round(2), "K": res["K"].round(1), "RSI": res["RSI"].round(1),
-                             "通過推薦過濾": np.where(res["eligible"], "✔", "")})
-        st.dataframe(show, use_container_width=True, hide_index=True)
-        st.caption(f"符合 {len(res)} 檔 / 流動性股票池 {len(snap)} 檔。")
+        st.info("尚無驗證結果。請到 GitHub Actions 手動執行 walkforward（之後每週六自動更新）。")
 
 # ============================================================================
 # 排程全市場掃描（由 GitHub Actions 計算；本頁只讀結果，不佔網站記憶體）
@@ -4125,7 +3851,7 @@ def load_latest_scan():
     return fetch_state_json("latest_scan.json")
 
 
-if page == PAGES[5]:
+if page == PAGES[3]:
     st.markdown("### 🔭 排程全市場掃描（更大的股票池，盤中每 20 分鐘由 GitHub Actions 計算並推播）")
     scan = load_latest_scan()
     if not scan:
@@ -4151,7 +3877,7 @@ if page == PAGES[5]:
 # ============================================================================
 # Tab 6：推播與自選股監控
 # ============================================================================
-if page == PAGES[6]:
+if page == PAGES[4]:
     st.markdown("### 🔔 推播與自選股監控（Telegram / LINE）")
     st.caption("頁面開著時每 20 分鐘自動掃描；要『瀏覽器關閉也推播』請在主機另外執行 `python tw_quant_app.py --daemon`。"
                "同一則訊號不會重複推送（記錄在 alert_state.json）。")
@@ -4210,5 +3936,5 @@ if page == PAGES[6]:
             st.caption(line)
 
 # 本次載入耗時：第一次（建引擎）會比較久，之後有快取通常幾秒內；如果每次都很慢，把這行數字告訴我
-sb.caption(f"⏱ 本次載入 {time.perf_counter() - _T0:.1f} 秒"
+st.caption(f"⏱ 本次載入 {time.perf_counter() - _T0:.1f} 秒"
            + (f"（其中載入資料/引擎 {_T_ENGINE:.1f} 秒）" if "_T_ENGINE" in globals() else "（輕量檢視，未載入引擎）"))
