@@ -6,7 +6,10 @@
 刪除 RSI反轉/反彈、布林收斂、KD、MACD 單獨計分與新聞關鍵字加減分（樣本外驗證為負/無效）；
 核心分數=精簡ensemble(RS多期+52週高+CMF20為主)+buffer40換手控制+OBV60輔助；波動調整動量/殘差動量/ATR停損經最終驗證不加入；0050核心+衛星。
 註：驗證股票池有存活者偏差，絕對報酬高估，僅供相對比較。
-TODO: point-in-time 股票池（歷史成交值滾動選池，消除存活者偏差）；跌停鎖死不可成交建模（目前停損出場假設可成交）。
+推翻改版(2026-12)：出場疊層移除（ATR/結構停損、保本、追蹤、10MA、頂背離、期滿），改 buffer40 月頻排名出場；
+參數固定精簡ensemble，WF 只驗證不挑參數；主力籌碼型 preset 移除（main 特徵非 point-in-time）；
+股票池加歷史成交值滾動資格（point-in-time 近似，仍有今日下載清單的存活者偏差，見報告）。
+TODO: 跌停鎖死不可成交建模。
       （背景推播模式）python tw_quant_app.py --daemon
 """
 from __future__ import annotations
@@ -840,14 +843,13 @@ class Params:
     heat: str = "中"
     active: float = 0.25        # 主動選股部位占資金比例；其餘閒置資金持有大盤(0050)。0 = 純大盤擇時
     bear_cash: bool = False    # True=大盤空頭時全部空手；False=空頭仍持有大盤(不輸大盤，但回撤較大)
-    partial: float = 0.5       # 漲到 +1R 先賣出的比例（分批停利：把浮盈變成實現獲利，勝率明顯提高，代價是少賺大波段）
+    partial: float = 0.0       # 已停用：分批停利屬出場疊層，推翻改版移除（保留欄位供舊存檔相容）
 
     def label(self) -> str:
         if self.active <= 0:
             return f"純大盤擇時｜空頭{'空手' if self.bear_cash else '續抱'}"
-        stop = "結構停損" if self.stop_mode == "structure" else f"ATR停損{self.stop_atr:g}×"
-        return (f"{self.preset}｜門檻{self.min_score:.0f}｜乖離{self.heat}｜{stop}｜TP1先賣{self.partial:.0%}｜剩餘跌破10MA/追蹤{self.trail_atr}ATR｜"
-                f"持股≤{self.hold}日｜主動{self.active:.0%}｜空頭{'空手' if self.bear_cash else '續抱大盤'}")
+        return (f"{self.preset}（固定精簡ensemble）｜門檻{self.min_score:.0f}｜乖離{self.heat}｜buffer40月頻排名出場（無停損疊層）｜"
+                f"主動{self.active:.0%}｜空頭{'空手' if self.bear_cash else '續抱大盤'}")
 
 
 # 特徵權重預設（2026-12 最終驗證 report2）：核心=精簡 ensemble（RS多期+52週高+CMF20）/3 為主成分，
@@ -857,27 +859,28 @@ BUFFER_RANK = 40      # 換手控制：已持有且排名未掉出前40者優先
 ENTRY_TOPK = 20       # 新進場只從前20名挑（buffer 保留區間為前40）
 PRESETS = {
     "均衡":       {"rsmulti": .30, "nh": .30, "cmf": .30, "obv": .05, "trend": .03, "lowvol": .02},
-    "主力籌碼型": {"cmf": .35, "rsmulti": .25, "nh": .20, "obv": .10, "main": .10},
+    # 主力籌碼型已移除：main 特徵來自主力資料、非 point-in-time 且回測/即時一致性未證實（report4）
     "強勢領漲型": {"rsmulti": .35, "nh": .35, "cmf": .20, "obv": .05, "trend": .05},
     "防守型":     {"nh": .30, "cmf": .25, "rsmulti": .20, "lowvol": .15, "trend": .05, "obv": .05},
 }
-# 參數網格刻意縮小（96+2 組）：自由度越少，越不容易「在歷史上剛好幸運」＝過擬合越少。
-# 停損3ATR、追蹤4.5ATR、持股30日等已是合理先驗，固定不調。
+# 參數固定（推翻改版）：不再用網格挑參數；WF 純驗證。
 LEARNED = "學習型"          # 權重不是人為設定，而是用訓練期資料學出來的（嶺迴歸），並只在『沒看過的』測試期驗證
 FEAT_NAMES = ("trend", "rsmulti", "obv", "cmf", "nh", "main", "lowvol")
 REBOUND = "__removed__"  # 反彈型已刪除（樣本外負報酬）；保留常數供舊存檔相容判斷
 DEFAULT_GRID = dict(
-    preset=list(PRESETS) + [LEARNED],
+    # 推翻改版：參數固定，WF 只驗證不挑參數（消除每 fold 重挑的選擇偏誤，report4）。
+    # 只保留固定精簡ensemble 一組 + 純大盤基準（make_combos 自動附加）。
+    preset=["均衡"],
     min_score=[65],
-    heat=["中", "寬", "極寬"],
-    stop_mode=["structure", "atr"],
+    heat=["中"],
+    stop_mode=["none"],
     stop_atr=[2.0],
     tp_r=[0.0],
     trail_atr=[4.5],
     hold=[30],
-    active=[0.15, 0.25, 0.4],  # 核心-衛星：0050核心60-85%，主動衛星上限40%
-    bear_cash=[False, True],
-    partial=[0.0, 0.5],
+    active=[0.25],  # 核心-衛星：0050核心75%，主動衛星25%
+    bear_cash=[False],
+    partial=[0.0],
 )
 
 # ----------------------------------------------------------------------------
@@ -1152,10 +1155,17 @@ def composite_score(feats: dict, preset: str) -> pd.DataFrame:
     return sum(feats[k] * v for k, v in w.items() if k in feats) / tot * 100
 
 
+PIT_POOL_N = 300   # point-in-time 資格：每日只讓「前一日為止歷史成交值前300」合格（滾動選池近似）
+
+
 def universe_masks(P: dict, flt: Filters):
     C = P["Close"]
+    # point-in-time：用落後一日的 20 日均成交值排名決定當日資格，避免用今日贏家清單回測過去。
+    # 限制：下載清單本身仍是今日成交值前 N 檔，下市/今日排名外股票不在資料內，存活者偏差未完全消除。
+    turn20 = (C * P["Volume"]).rolling(20).mean().shift(1)
+    pit_ok = turn20.rank(axis=1, ascending=False, method="min") <= PIT_POOL_N
     liquid = ((C > flt.min_price) & (P["Turnover_MA5"] >= flt.min_turnover) & (P["Amp20"] >= flt.min_amp)
-              & (P["Volume"] > 0) & P["MA60"].notna() & P["ATR"].notna())
+              & (P["Volume"] > 0) & P["MA60"].notna() & P["ATR"].notna() & pit_ok)
     trend_ok = (C > P["MA20"]) & (C > P["MA60"]) & (P["MA20_slope5"] > -0.005)
     heat_ok = (P["Bias5"] <= flt.bias5_max) & (P["Bias20"] <= flt.bias20_max)
     return liquid, liquid & trend_ok & heat_ok
@@ -1447,9 +1457,9 @@ def _x_at(A, d, j) -> dict:
 
 
 def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 18):  # Top15-20 分散取代 Top4
-    """進場：隔日開盤。停損：結構破壞（或 ATR）。出場：TP1 分批 → 剩餘部位跌破 10MA / 追蹤停利；
-    另有 頂背離、高檔爆量長上影、月線連 2 日失守（均於收盤判定、次日開盤執行）。
-    反彈型（preset=反彈型）在空頭環境(lv==0)仍允許最多1檔小部位進場。"""
+    """推翻改版：進場隔日開盤（跳空≥5%不追）；出場只有 buffer40 月頻排名出場
+    （持有滿20日後每20日檢查，排名掉出前40才於次日開盤出場）與視窗結束。
+    ATR/結構停損、保本、追蹤、10MA、頂背離、期滿出場已移除（report4 量化為主要拖累）。"""
     A = eng.arr
     O, H, L, C, Cf, ATR = A["O"], A["H"], A["L"], A["C"], A["Cf"], A["ATR"]
     MA10, MA20, TD, DS = A["MA10"], A["MA20"], A["TOPDIV"], A["DISTR"]
@@ -1487,7 +1497,7 @@ def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 1
         sleeve_days += sleeve_on
         lv0_days += (lv == 0)
 
-        # 1) 開盤進場（訊號來自前一日收盤）；倉位 = min(主動額度/4, 風險預算/停損距離, 現金)
+        # 1) 開盤進場（訊號來自前一日收盤）；等權倉位 = 主動額度/max_pos
         allowed = 0 if params.active <= 0 else min(max_pos, max_by_lvl[lv])
         entry_days = [x for x in entry_days if d - x < 5]
         if len(pos) < allowed and len(entry_days) < 6:  # 換手預算：5日內最多新進6檔
@@ -1506,82 +1516,37 @@ def simulate(eng: Engine, params: Params, start: int, end: int, max_pos: int = 1
                 if SURGE[d - 1, j] == 1 and o / pc - 1 > 0.02:   # 昨日爆量大漲(隔日沖常見標的)，開高超過 2% 不追
                     continue
                 fill = o * (1 + slip)
-                plan = plan_trade2(fill, _x_at(A, d - 1, j), params.stop_mode, params.stop_atr)
-                if not plan["ok"]:          # 停損太遠或上方壓力太近 → 風報比不成立，換下一檔
-                    continue
-                stop, R = plan["stop"], plan["R"]
+                R = atr if np.isfinite(atr) and atr > 0 else fill * 0.05   # 僅供 R 倍數統計，非停損
                 equity = cash + sum(p["sh"] * float(Cf[d - 1, p["j"]]) for p in pos)
-                alloc = min(equity * params.active / max_pos * 1.5, cash, equity * eng.risk_frac / max(R / fill, 1e-9))
+                alloc = min(equity * params.active / max_pos, cash)
                 sh = int(alloc / (fill * (1 + fee)))
                 if sh <= 0:
                     continue
                 cost = sh * fill * (1 + fee)
                 cash -= cost + (cost * SLEEVE_FRIC if sleeve_on else 0.0)
-                kind = "ATR停損" if plan["basis"].startswith("ATR") else "結構破壞停損"
-                pos.append(dict(j=j, d0=d, fill=fill, stop=stop, tp1=plan["tp1"], R=R, sh=sh, sh0=sh, extra=0.0,
-                                scaled=False, atr=atr, hh=fill, ll=fill, kind=kind, flag=None, b20=0, b60=0,
-                                basis=plan["basis"], rr=plan["rr"]))
+                pos.append(dict(j=j, d0=d, fill=fill, stop=np.nan, tp1=np.nan, R=R, sh=sh, sh0=sh, extra=0.0,
+                                scaled=False, atr=atr, hh=fill, ll=fill, kind="buffer40排名出場", flag=None, b20=0, b60=0,
+                                basis="buffer40月頻排名出場（無停損疊層）", rr=np.nan))
                 entry_days.append(d)
                 if len(pos) >= allowed or len(entry_days) >= 6:
                     break
 
-        # 2) 盤中出場（停損優先於停利；保守）
+        # 2) 出場：只有 buffer40 月頻排名出場（前一日收盤判定、今日開盤執行）
         for p in list(pos):
             j = p["j"]
             o, h, l, c = float(O[d, j]), float(H[d, j]), float(L[d, j]), float(C[d, j])
             if np.isnan(c):
                 continue
             p["hh"], p["ll"] = max(p["hh"], h), min(p["ll"], l)
-            px = reason = None
-            if p["flag"]:                                   # 前一日收盤已判定出場 → 今日開盤出清
-                px, reason = o, p["flag"]
-            elif o <= p["stop"]:
-                px, reason = o, "跳空停損"
-            elif l <= p["stop"]:
-                px, reason = p["stop"], p["kind"]
-            elif d - p["d0"] + 1 >= params.hold and (c < p["fill"] + p["R"] or d - p["d0"] + 1 >= 3 * params.hold):
-                px, reason = c, "期滿出場"            # 時間停損只對沒走出來的部位；賺超過 1R 的交給移動停損
-            if px is not None:
-                close_pos(p, d, px, reason, sleeve_on)
+            if p["flag"]:
+                close_pos(p, d, o, p["flag"], sleeve_on)
                 pos.remove(p)
                 continue
-            # buffer40 換手控制：約每月（持有滿20日後每20日）檢查，排名掉出前40才出場；
-            # 未掉出者保留，避免排名噪音造成假換股（report2 兩組 ensemble 一致改善）
             age = d - p["d0"] + 1
-            if p["flag"] is None and age >= 20 and age % 20 == 0:
+            if age >= 20 and age % 20 == 0:
                 buf = {int(order[d - 1, k]) for k in range(order.shape[1]) if not np.isnan(valid[d - 1, k])}
                 if j not in buf:
                     p["flag"] = "排名掉出前40(buffer40)"
-            # TP1（前高/費波那契目標，限價單）：先賣一部分，其餘改用 10MA 追蹤
-            if not p["scaled"] and h >= p["tp1"]:
-                if params.partial > 0:
-                    k_sh = int(p["sh0"] * params.partial)
-                    if 0 < k_sh < p["sh"]:
-                        part = k_sh * max(o, p["tp1"]) * (1 - slip - fee - tax)
-                        cash += part - (part * SLEEVE_FRIC if sleeve_on else 0.0)
-                        p["extra"] += part
-                        p["sh"] -= k_sh
-                p["scaled"] = True
-            # 停損上移（隔日起生效）：+1R 保本、+1.5R 起移動停利
-            if p["hh"] >= p["fill"] + p["R"]:
-                be = tick_round(p["fill"] * 1.006)
-                if be > p["stop"]:
-                    p["stop"], p["kind"] = be, "保本出場"
-            if p["hh"] >= p["fill"] + 1.5 * p["R"]:
-                tr_ = tick_round(p["hh"] - params.trail_atr * p["atr"])
-                if tr_ > p["stop"]:
-                    p["stop"], p["kind"] = tr_, "移動停利"
-            # 收盤後判定、次日開盤執行的出場訊號
-            if (c > p["fill"] and DS[d, j] == 1) or (c > p["fill"] + 0.5 * p["R"] and TD[d, j] == 1):
-                p["flag"] = "頂背離/爆量長上影出貨"       # 已有獲利才用動能衰竭訊號兌現
-            if p["flag"] is None and (p["scaled"] or p["hh"] >= p["fill"] + 1.5 * p["R"]) and c < MA10[d, j]:
-                p["flag"] = "跌破10MA出清"
-            p["b20"] = p["b20"] + 1 if c < MA20[d, j] else 0
-            if p["flag"] is None and p["b20"] >= 2:
-                p["flag"] = "跌破20MA且未站回"
-            p["b60"] = p["b60"] + 1 if c < MA60[d, j] else 0
-            if p["flag"] is None and p["b60"] >= 2:
-                p["flag"] = "跌破60MA且未站回"
 
         if sleeve_on:                           # 閒置資金吃大盤報酬
             cash *= (1 + SR[d])
@@ -1890,6 +1855,26 @@ def walk_forward(eng: Engine, grid: dict | None = None, train_days: int = 250, t
     final_params, final_stats = combos[fi_best], fin_stats[fi_best]
     final_ok = fsm[fi_best] > -1e8
 
+    # alpha t（月頻超額，避免日自相關灌水）與跨 fold 一致性，供 verdict 判定
+    _alpha_t_m, _fold_pos = np.nan, np.nan
+    try:
+        _ex = []
+        for (b_, e_), (_, q_) in zip(test_ranges, [(None, c) for c in chained]):
+            _days = np.arange(b_, e_)
+            _bench_cum = np.cumprod(1 + eng.sleeve_ret[_days])
+            _strat_cum = (q_ / q_.iloc[0]).to_numpy() if len(q_) else np.array([])
+            if len(_strat_cum) == len(_bench_cum) and len(_strat_cum) > 20:
+                _ex.append((_strat_cum[-1] - _bench_cum[-1]) * 100)
+        if len(_ex) >= 3:
+            _fold_pos = float(np.mean(np.array(_ex) > 0))
+        _eq_all = pd.concat(chained) if chained else pd.Series(dtype=float)
+        if len(_eq_all) > 60:
+            _bm = eng.sleeve.reindex(_eq_all.index).ffill()
+            _m_ex = (_eq_all.resample("ME").last().pct_change() - _bm.resample("ME").last().pct_change()).dropna()
+            if len(_m_ex) >= 6 and _m_ex.std(ddof=1) > 0:
+                _alpha_t_m = float(_m_ex.mean() / (_m_ex.std(ddof=1) / np.sqrt(len(_m_ex))))
+    except Exception:
+        pass
     oos_tr = pd.concat(oos_trades, ignore_index=True) if oos_trades else pd.DataFrame()
     oos_eq = pd.concat(chained) if chained else pd.Series(dtype=float)
     oos_stats = summarize(oos_tr, oos_eq if len(oos_eq) else None)
@@ -1901,6 +1886,7 @@ def walk_forward(eng: Engine, grid: dict | None = None, train_days: int = 250, t
                 final_params=final_params if final_ok else Params(), final_stats=final_stats, final_ok=final_ok,
                 train_days=train_days, test_days=test_days, fold_info=fold_info, test_ranges=test_ranges,
                 obj_mode=obj_mode, learned_model=final_model, ic_oos=ic_oos, fold_models=fold_models,
+                alpha_t_month=_alpha_t_m, fold_pos_frac=_fold_pos,
                 feat_ic=feature_ic(eng, 10))
 
 
@@ -2002,6 +1988,16 @@ def verdict(wf: dict, bench_ret_pct: float | None = None):
     if not np.isnan(o["mdd"]) and o["mdd"] > 25:
         down("yellow")
         bullets.append(f"樣本外最大回撤 {o['mdd']:.1f}%，偏大（請對照同期大盤的回撤）。")
+    at = wf.get("alpha_t_month", np.nan)
+    if at is not None and np.isfinite(at):
+        bullets.append(f"月頻超額 alpha t 值 {at:.2f}（可證實門檻 >2）。")
+        if at <= 2:
+            down("yellow")
+    fp_ = wf.get("fold_pos_frac", np.nan)
+    if fp_ is not None and np.isfinite(fp_):
+        bullets.append(f"跨 fold 一致性：{fp_ * 100:.0f}% 的 fold 超額為正。")
+        if fp_ < 0.5:
+            down("yellow")
     heads = {"green": "樣本外驗證：通過基本檢查（仍不保證未來獲利）。",
              "yellow": "樣本外驗證：有疑慮，建議縮小主動部位或僅作觀察。",
              "red": "樣本外驗證：未通過，策略目前沒有可證實的優勢。"}
@@ -2258,11 +2254,9 @@ def latest_candidates(eng: Engine, params: Params, top: int = 10, exclude: set |
     for code in pool:
         close = float(P["Close"][code].iloc[-1])
         fill = close * (1 + eng.costs.slip)
-        plan = plan_trade2(fill, _row_x(P, code), params.stop_mode, params.stop_atr)
-        if not plan["ok"]:                       # 停損太遠 / 上方壓力太近 → 風報比不成立，不推薦
-            rejected.append((code, plan["reason"]))
-            continue
-        stop = plan["stop"]
+        plan = plan_trade2(fill, _row_x(P, code), "structure", params.stop_atr)
+        # 推翻改版：不再因停損距離/風報比剔除推薦（出場改 buffer40 排名）；stop/tp 僅供參考顯示
+        stop = plan["stop"] if plan["ok"] else close * 0.9
         turn5 = float(P["Turnover_MA5"][code].iloc[-1])
         bonus, det = chip_fn(code, close, turn5) if chip_fn else (0.0, {})
         det = dict(det)
@@ -2272,7 +2266,7 @@ def latest_candidates(eng: Engine, params: Params, top: int = 10, exclude: set |
         tech = float(S[code])
         out.append(dict(code=code, score=tech, bonus=bonus, final=tech + bonus, chip=det, news={}, news_bonus=0.0,
                         group=eng.groups.get(code, ""), close=close, pct=float(P["pct"][code].iloc[-1]),
-                        stop=stop, tp=plan["tp1"], tp2=plan["tp2"], rr=plan["rr"], basis=plan["basis"],
+                        stop=stop, tp=plan.get("tp1", float("nan")), tp2=plan.get("tp2", float("nan")), rr=plan.get("rr", float("nan")), basis="buffer40月頻排名出場（停損價僅參考）",
                         risk_pct=(fill - stop) / fill * 100, turnover_yi=turn5 / 1e8,
                         volume_lots=float(P["Volume"][code].iloc[-1]) / 1000,
                         bias5=float(P["Bias5"][code].iloc[-1]), bias20=float(P["Bias20"][code].iloc[-1]),
@@ -2530,12 +2524,9 @@ def fetch_state_json(name: str):
 
 
 def load_best_params(fetch=None):
-    raw = fetch("best_params.json") if fetch else fetch_state_json("best_params.json")
-    try:
-        p = Params(**{k: raw[k] for k in Params.__dataclass_fields__ if k in raw})
-        return p if ((p.preset in PRESETS or p.preset == LEARNED) and p.heat in HEATS) else None   # 舊版存檔的參數名稱不相容時忽略
-    except Exception:
-        return None
+    # 推翻改版：參數固定，不再採用 WF 挑出的 best_params（避免舊存檔把弱 preset 帶回來）。
+    # best_params.json 仍由排程寫入供紀錄/相容，但推薦一律用固定精簡ensemble。
+    return Params()
 
 
 def load_meta_core(hour_key: str) -> dict:
@@ -2690,7 +2681,7 @@ def next_open_text(now: dt.datetime) -> str:
 def alert_time_line(a: "Alert") -> str:
     line = f"🕒 偵測 {a.ts}" + (f"｜資料日 {a.asof}" if a.asof else "")
     if a.cat == "cand":
-        line += f"\n⏰ 建議進場：{next_open_text(now_tw())}附近；開盤跳空 ≥5% 不追；盤中跌破停損價即出場"
+        line += f"\n⏰ 建議進場：{next_open_text(now_tw())}附近；開盤跳空 ≥5% 不追；出場依 buffer40 月頻排名（無停損疊層）"
     return line
 
 
@@ -3174,6 +3165,7 @@ def wf_pack(wf: dict, eng: Engine) -> dict:
         bench=(bq / bq.iloc[0]).tolist() if len(bq) > 1 else [], bench_ret=bret,
         oos_stats=wf["oos_stats"], is_expectancy=wf["is_expectancy"], rank_pct_median=wf["rank_pct_median"],
         preset_selection=wf["preset_selection"], fold_info=wf["fold_info"],
+        alpha_t_month=wf.get("alpha_t_month"), fold_pos_frac=wf.get("fold_pos_frac"),
         diag_items=items, diag_exit=ex.reset_index().rename(columns={"reason": "出場原因"}).to_dict("records") if len(ex) else [],
         sq=sq, learned_model=wf.get("learned_model")))
 
@@ -3193,7 +3185,8 @@ def wf_unpack(d: dict):
               is_expectancy=fix(d["is_expectancy"]), rank_pct_median=fix(d["rank_pct_median"]),
               preset_selection=d["preset_selection"], n_folds=m["n_folds"], n_combos=m["n_combos"], final_params=fp,
               final_ok=d["final_ok"], train_days=m["train_days"], test_days=m["test_days"], fold_info=d["fold_info"],
-              test_ranges=[], obj_mode=m["obj_mode"])
+              test_ranges=[], obj_mode=m["obj_mode"], alpha_t_month=fix(d.get("alpha_t_month")) if d.get("alpha_t_month") is not None else nan,
+              fold_pos_frac=fix(d.get("fold_pos_frac")) if d.get("fold_pos_frac") is not None else nan)
     bench = pd.Series(d["bench"], index=eq.index[:len(d["bench"])], dtype=float) if d["bench"] else pd.Series(dtype=float)
     sq = {}
     for hz, r in d["sq"].items():
@@ -3238,7 +3231,7 @@ def run_wf_cycle():
     now = now_tw()
     cfg = notify_cfg()
     meta = load_meta_core(now.strftime("%Y-%m-%d-%H"))
-    pack, notes = run_wf_local(meta, int(os.environ.get("N_BT", "300")), SCAN_EXCL, float(os.environ.get("RISK_PCT", "1.5")),
+    pack, notes = run_wf_local(meta, int(os.environ.get("N_BT", "600")), SCAN_EXCL, float(os.environ.get("RISK_PCT", "1.5")),
                                0.6, 0.10, 250, 80, os.environ.get("OBJ_MODE", "balanced"))
     if pack is None:
         print("資料不足，無法 walk-forward", flush=True)
