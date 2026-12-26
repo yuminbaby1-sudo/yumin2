@@ -1,0 +1,15 @@
+{
+  "preset": "均衡",
+  "min_score": 65,
+  "stop_mode": "none",
+  "stop_atr": 2.0,
+  "tp_r": 0.0,
+  "hold": 30,
+  "trail_atr": 4.5,
+  "heat": "中",
+  "active": 0.25,
+  "bear_cash": false,
+  "partial": 0.0,
+  "verdict": "red",
+  "saved": "2026-12-26T16:31:17.198700+08:00"
+}
